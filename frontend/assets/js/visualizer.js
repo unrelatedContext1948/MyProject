@@ -41,15 +41,17 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // AI-GENERATED WITH Antigravity / Gemini (December 2026)
   // Prompt: Implement a silky, volumetric glowing circular aurora visualizer for ad breaks
-  // matching the design reference (nested translucent indigo -> blue -> cyan -> lime-mint
-  // ribbons with ambient emerald halo and audio-reactive organic undulations).
+  // matching DOCS/screenshots/zielbild.png (translucent cobalt -> petrol -> cyan/turquoise ->
+  // luminous lime-mint folded silk layers, separate emerald-teal outer halo, deep black center).
   const AUDIO_BINS = 32; // power-of-two width for seamless REPEAT-wrapped WebGL1 texture
   const SAMPLE_WINDOW = 512;
+  const TAU = Math.PI * 2;
 
   let timeData = null;
   let freqData = null;
   const rawSamples = new Float32Array(AUDIO_BINS * 2);
   const targetRing = new Float32Array(AUDIO_BINS);
+  const temporalRing = new Float32Array(AUDIO_BINS);
   const smoothRing = new Float32Array(AUDIO_BINS);
   const tempRing = new Float32Array(AUDIO_BINS);
   const audioTexBytes = new Uint8Array(AUDIO_BINS * 4);
@@ -63,10 +65,36 @@ document.addEventListener("DOMContentLoaded", function () {
   let cssWidth = 0;
   let cssHeight = 0;
   let dpr = 1;
+  let startTime = null;
+  let lastFrameTime = null;
+  let lastFallbackDraw = -Infinity;
 
-  // Offscreen WebGL canvas for smooth analytical plasma-silk ribbons (composited onto 2D canvas)
+  // Offscreen WebGL canvas for smooth analytical aurora-silk rendering (composited onto 2D canvas)
   const glCanvas = document.createElement("canvas");
   let glState = null;
+
+  // Offscreen 2D distance-field fallback buffer (used only if WebGL is unavailable)
+  const ANGLE_STEPS = 512;
+  const fbCanvas = document.createElement("canvas");
+  const fbCtx = fbCanvas.getContext("2d");
+  const fbRadii = {
+    I: new Float32Array(ANGLE_STEPS),
+    B: new Float32Array(ANGLE_STEPS),
+    T: new Float32Array(ANGLE_STEPS),
+    C: new Float32Array(ANGLE_STEPS),
+    R: new Float32Array(ANGLE_STEPS),
+    vB: new Float32Array(ANGLE_STEPS),
+    vT: new Float32Array(ANGLE_STEPS),
+    vI: new Float32Array(ANGLE_STEPS),
+    vC: new Float32Array(ANGLE_STEPS),
+    k: new Float32Array(ANGLE_STEPS),
+  };
+  let fbWidth = 0;
+  let fbHeight = 0;
+  let fbImageData = null;
+  let fbR = null;
+  let fbAngleIdx = null;
+  let fbAngleFrac = null;
 
   const VERT_SRC = `
     attribute vec2 aPos;
@@ -96,176 +124,177 @@ document.addEventListener("DOMContentLoaded", function () {
       return texture2D(uAudioTex, vec2(u, 0.5)).r * 2.0 - 1.0;
     }
 
-    // Fast smooth falloff without expensive pow() (great on mobile GPUs & software WebGL)
-    float softExp(float x) {
-      return exp(-x * sqrt(max(x, 0.0)));
+    // Continuous asymmetric Gaussian falloff (eliminates hard ridge discontinuities)
+    float g(float d, float wi, float wo) {
+      float q = d / (d < 0.0 ? wi : wo);
+      return exp(-q * q);
     }
 
-    // Smooth organic wave contour with per-layer harmonic character + seamless circular audio wave
-    float waveLayer(
-      float a,
-      float t,
-      float phase,
-      float speedMul,
-      vec4 hWeights,
-      float audioShift,
-      float audioAmp
-    ) {
-      float w =
-        hWeights.x * sin(6.0 * a + t * 0.34 * speedMul + phase) +
-        hWeights.y * sin(5.0 * a - t * 0.25 * speedMul + phase * 1.65 + 1.15) +
-        hWeights.z * sin(3.0 * a + t * 0.18 * speedMul - phase * 0.85 + 2.35) +
-        hWeights.w * sin(7.0 * a - t * 0.29 * speedMul + phase * 2.15 + 0.55) +
-        0.16 * sin(2.0 * a + t * 0.12 * speedMul + phase * 0.70);
-
-      float audio = sampleAudio(a, audioShift);
-      float shapeDrive = 0.76 + 0.40 * uLoudness + 0.24 * uMid;
-      return w * 0.019 * shapeDrive + audio * audioAmp;
-    }
-
-    // Asymmetric luminous silk ribbon: sharp glowing ridge + deep inward veil + soft outward glow
-    vec3 drawRibbon(
+    // Translucent silk material body (source-over mix) + local specular light crest
+    vec3 fold(
+      vec3 c,
       float d,
-      float coreW,
-      float inW,
-      float outW,
-      vec3 coreCol,
-      vec3 veilInCol,
-      vec3 glowOutCol,
-      float coreAmp,
-      float veilInAmp,
-      float glowOutAmp
+      vec3 w,
+      vec3 dye,
+      vec3 light,
+      float amp,
+      float v
     ) {
-      float dc = d / coreW;
-      float crest = exp(-dc * dc);
-      float inward = d < 0.0 ? softExp(-d / inW) : 0.0;
-      float outward = d > 0.0 ? softExp(d / outW) : softExp(-d / (outW * 0.55));
-      return coreCol * (crest * coreAmp)
-           + veilInCol * (inward * veilInAmp)
-           + glowOutCol * (outward * glowOutAmp);
+      float q = d / (0.72 + 0.50 * v);
+      c = mix(c, dye, v * g(q, w.x, w.y));
+      return c + light * (amp * v * g(q, w.z, w.z));
+    }
+
+    // Hue-preserving highlight compression on 0-255 calibrated RGB values
+    vec3 tone(vec3 c) {
+      c /= 255.0;
+      float m = max(c.r, max(c.g, c.b));
+      if (m <= 0.90) {
+        return c;
+      }
+      return c * ((1.0 - 0.10 * exp(-(m - 0.90) / 0.10)) / m);
     }
 
     void main() {
-      // Center slightly above vertical midpoint so AD BREAK label sits cleanly underneath
-      vec2 frag = vUv * uRes;
-      vec2 center = vec2(uRes.x * 0.5, uRes.y * 0.548); // WebGL y=0 is bottom -> top y = 0.452
-      vec2 p = (frag - center) / uRes.y;
-
+      // Center vertically near 49% from top (WebGL y=0 is bottom -> 0.510)
+      vec2 p = (vUv - vec2(0.500, 0.510)) * uRes / uRes.y;
       float r = length(p);
 
-      // Early exit for pure-black outer margins of the 16:9 screen
-      if (r > 0.68) {
+      // Early exit for deep black center pinpoint and outer margins
+      if (r <= 0.018 || r > 0.68) {
         gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
       }
 
       float a = atan(p.y, p.x);
       float t = uTime;
+      float z = a + 0.045 * t;
 
-      // Gentle breathing with idle motion + bass pulse
-      float breath = 1.0 + sin(t * 1.05) * 0.009 + uBass * 0.035;
-      float audioBase = 0.025 + 0.014 * uLoudness;
+      // Shared coherent audio deformation (neutral at silence, smooth organic drive with audio)
+      float b =
+        0.002 * sin(1.05 * t) +
+        0.010 * uBass +
+        0.012 * sampleAudio(a, 0.0);
+      float D = 1.0 + 0.14 * uMid + 0.08 * uLoudness;
 
-      // 5 nested overlapping organic wave contours (inner violet-indigo -> smoky blue -> cyan -> aqua -> outer lime)
-      float w0 = waveLayer(a, t, 0.35,  0.80, vec4(0.32, 0.48, 0.42, 0.14), 0.2, audioBase * 0.50);
-      float w1 = waveLayer(a, t, 1.65, -0.92, vec4(0.45, 0.36, 0.32, 0.22), 1.4, audioBase * 0.68);
-      float w2 = waveLayer(a, t, 2.90,  1.04, vec4(0.50, 0.32, 0.24, 0.26), 2.7, audioBase * 0.85);
-      float w3 = waveLayer(a, t, 4.15, -1.08, vec4(0.44, 0.42, 0.28, 0.20), 4.0, audioBase * 0.92);
-      float w4 = waveLayer(a, t, 5.20,  0.88, vec4(0.56, 0.34, 0.26, 0.24), 5.1, audioBase * 0.78);
+      // Outer lime-mint contour (strong 2nd/4th/6th/7th harmonics for organic fluid envelope)
+      float R =
+        0.421 + b +
+        0.011 * cos(2.0 * a) -
+        0.006 * sin(4.0 * z + 1.10) +
+        0.010 * sin(6.0 * z + 1.93) +
+        0.009 * sin(7.0 * a - 0.19 * t - 2.67);
 
-      float r0 = (0.250 + w0) * breath;
-      float r1 = (0.292 + w1) * breath;
-      float r2 = (0.324 + w2) * breath;
-      float r3 = (0.354 + w3) * breath;
-      float r4 = (0.390 + w4) * breath;
+      // Gently cradle the lower contour above the AD BREAK label
+      float e = max(0.0, -sin(a) * R - 0.394);
+      R -= e * e / (e + 0.010);
 
-      float d0 = r - r0;
-      float d1 = r - r1;
-      float d2 = r - r2;
-      float d3 = r - r3;
-      float d4 = r - r4;
-
-      // Subtle caustic sheen: outward wave crests catch slightly more light, like moving silk/glass
-      float sheen2 = 0.86 + 0.26 * smoothstep(-0.025, 0.025, w2);
-      float sheen3 = 0.86 + 0.26 * smoothstep(-0.025, 0.025, w3);
-      float sheen4 = 0.90 + 0.20 * smoothstep(-0.025, 0.025, w4);
-
-      vec3 col = vec3(0.0);
-
-      // 1) Wide, dreamy outer emerald-teal atmospheric halo surrounding the circle
-      float outerDist = max(d4, 0.0);
-      float haloWide = softExp(outerDist / 0.130);
-      float haloMid  = softExp(outerDist / 0.050);
-      float outerMask = smoothstep(0.20, 0.36, r);
-      float haloPulse = 0.92 + 0.24 * uBass + 0.14 * uLoudness;
-      col += vec3(0.005, 0.27, 0.24) * haloWide * outerMask * 0.76 * haloPulse;
-      col += vec3(0.04, 0.56, 0.37) * haloMid * outerMask * 0.58 * haloPulse;
-
-      // 2) Deep velvety midnight indigo-violet inside the inner wall, fading to pure black at center
-      float coreVoid = smoothstep(0.055, 0.225, r);
-      float innerChamber = d0 < 0.0 ? softExp(-d0 / 0.110) : softExp(d0 / 0.045);
-      col += vec3(0.11, 0.09, 0.54) * innerChamber * coreVoid * (0.64 + 0.28 * uBass);
-
-      // 3) Innermost indigo-violet silk contour (subtle periwinkle-violet crest)
-      col += drawRibbon(
-        d0,
-        0.0105, 0.050, 0.028,
-        vec3(0.36, 0.34, 0.96), // rich indigo-violet ridge
-        vec3(0.13, 0.11, 0.58), // deep violet-indigo inward veil
-        vec3(0.09, 0.20, 0.68), // royal blue outward blend
-        0.52, 0.30, 0.16
-      ) * coreVoid;
-
-      // 4) Soft, smoky electric-blue transitional veil (bridges indigo into cyan without harsh wire lines)
-      col += drawRibbon(
-        d1,
-        0.0185, 0.048, 0.036,
-        vec3(0.12, 0.42, 0.96), // soft cobalt-blue fold
-        vec3(0.07, 0.18, 0.64), // deep indigo-blue inward mist
-        vec3(0.03, 0.38, 0.74), // ocean-blue outward blend
-        0.36, 0.26, 0.20
+      // Inner cobalt wall with pronounced 2nd/3rd/4th harmonics
+      float I = 0.270 + b + D * (
+        0.010 * sin(2.0 * z + 0.65) +
+        0.016 * sin(3.0 * z + 0.59) +
+        0.015 * sin(4.0 * a - 0.14 * t + 3.13) +
+        0.006 * sin(5.0 * z + 1.07)
       );
 
-      // 5) Crisp cerulean-cyan flowing silk fold
-      col += drawRibbon(
-        d2,
-        0.0090, 0.042, 0.028,
-        vec3(0.02, 0.84, 1.00), // crisp electric cyan ridge
-        vec3(0.02, 0.36, 0.68), // deep cerulean inward silk
-        vec3(0.02, 0.56, 0.72), // cyan-teal outward mist
-        0.84 * sheen2, 0.30, 0.22
+      // Dominant turquoise-cyan fold clamped cleanly between inner wall and outer rim
+      float C = 0.355 + b + D * (
+        0.009 * cos(2.0 * a) +
+        0.015 * sin(3.0 * z + 1.27) +
+        0.015 * sin(5.0 * a - 0.16 * t + 2.11) +
+        0.015 * sin(7.0 * z) +
+        0.009 * sin(8.0 * a - 0.17 * t - 1.46)
+      );
+      C = clamp(C, I + 0.024, R - 0.012);
+
+      // Geometrically coupled intermediate folds (local braiding & controlled crossings)
+      float B = mix(I, C, 0.43 + 0.17 * sin(5.0 * z + 0.6));
+      float T = clamp(
+        C - 0.022 +
+        0.028 * sin(4.0 * z - 1.1) +
+        0.008 * sin(6.0 * a - 0.24 * t),
+        I + 0.010,
+        R - 0.016
       );
 
-      // 6) Bright turquoise-aqua overlapping fold
-      col += drawRibbon(
-        d3,
-        0.0086, 0.040, 0.026,
-        vec3(0.08, 0.98, 0.92), // vibrant turquoise-aqua ridge
-        vec3(0.02, 0.52, 0.64), // rich teal inward veil
-        vec3(0.08, 0.74, 0.60), // mint-teal outward glow
-        0.96 * sheen3, 0.32, 0.25
+      // Deep midnight-blue interior gradient (no violet cast) -> petrol transition
+      float x = min(r / 0.270, 1.0);
+      vec3 c = vec3(
+        16.0 * x * x,
+        35.0 * x * x,
+        78.0 * x * sqrt(x)
+      );
+      c = mix(c, vec3(11.0, 38.0, 78.0), smoothstep(-0.005, 0.036, r - I));
+      c = mix(c, vec3(0.0, 103.0, 116.0), smoothstep(I + 0.010, max(I + 0.045, C), r));
+
+      // Translucent silk folds with angle-modulated width & visibility
+      float s = 0.30 * t;
+
+      // Smoky cobalt fold
+      c = fold(
+        c, r - B,
+        vec3(0.038, 0.019, 0.008),
+        vec3(12.0, 48.0, 97.0),
+        vec3(8.0, 43.0, 59.0),
+        0.72,
+        0.68 + 0.32 * sin(5.0 * a + 2.1 + s)
       );
 
-      // 7) Outermost luminous lime-chartreuse crest (bold, juicy green-lime rim)
-      float rimShimmer = (1.0 + 0.18 * uHigh + 0.14 * uLoudness) * sheen4;
-      col += drawRibbon(
-        d4,
-        0.0084, 0.038, 0.029,
-        vec3(0.52, 1.00, 0.38), // saturated luminous chartreuse-lime ridge
-        vec3(0.08, 0.72, 0.50), // emerald-turquoise inward veil
-        vec3(0.18, 0.90, 0.36), // vivid lime-emerald outward glow
-        1.34 * rimShimmer, 0.33, 0.42
+      // Deep cyan-petrol fold
+      c = fold(
+        c, r - T,
+        vec3(0.033, 0.023, 0.006),
+        vec3(0.0, 122.0, 147.0),
+        vec3(0.0, 86.0, 79.0),
+        0.86,
+        0.68 + 0.32 * sin(4.0 * a + 1.3 + s)
       );
 
-      // Crisp warm lime-mint core highlight right along the outer ridge (never flat white)
-      float d4Hot = d4 / 0.0038;
-      float hotRim = exp(-d4Hot * d4Hot);
-      col += vec3(0.76, 1.00, 0.58) * hotRim * (0.46 * rimShimmer);
+      // Inner cobalt-blue silk reflection
+      c = fold(
+        c, r - I,
+        vec3(0.023, 0.014, 0.006),
+        vec3(26.0, 39.0, 100.0),
+        vec3(42.0, 57.0, 84.0),
+        1.0,
+        0.68 + 0.32 * sin(3.0 * a + 1.1 + s)
+      );
 
-      // Gentle highlight compression that preserves rich saturation (avoids pastel white-out)
-      col = col / (1.0 + col * 0.52);
+      // Main turquoise-aqua silk fold
+      c = fold(
+        c, r - C,
+        vec3(0.035, 0.023, 0.006),
+        vec3(0.0, 153.0, 151.0),
+        vec3(0.0, 106.0, 96.0),
+        1.0,
+        0.82 + 0.18 * sin(3.0 * a - 0.4 + s)
+      );
 
-      gl_FragColor = vec4(col, 1.0);
+      // Separate outer emerald-teal atmospheric halo (does not wash out inner petrol gaps)
+      float d = r - R;
+      float k = 0.5 + 0.5 * sin(5.0 * a - 0.18 * t + 0.7);
+
+      vec3 halo =
+        vec3(0.0, 80.0, 80.0) * g(d, 0.093, 0.093) +
+        vec3(55.0, 102.0, 22.0) * g(d, 0.026, 0.026);
+      halo *= (1.0 + 0.14 * uBass) * (1.0 - smoothstep(0.125, 0.194, d));
+
+      // Emerald inward silk veil along the outer rim
+      c = mix(c, vec3(0.0, 182.0, 135.0), g(d, 0.044, 0.020) * (0.45 + 0.34 * k));
+
+      // Transition smoothly from ring material into exterior atmosphere
+      c = mix(c, halo, smoothstep(-0.033, 0.0, d));
+
+      // Broad asymmetric lime-mint outer rim illumination
+      c += vec3(66.0, 63.0, 45.0) * g(d, 0.024 + 0.009 * k, 0.010);
+      c += vec3(78.0, 35.0, 57.0)
+         * g(d, 0.009 + 0.003 * k, 0.006)
+         * (1.0 + 0.10 * uHigh + 0.18 * (k - 0.5));
+
+      // Pure black center void applied to final composite
+      c *= smoothstep(0.018, 0.075, r);
+
+      gl_FragColor = vec4(tone(c), 1.0);
     }
   `;
 
@@ -335,6 +364,44 @@ document.addEventListener("DOMContentLoaded", function () {
 
   glState = initWebGL();
 
+  function resizeFallbackBuffer(w, h) {
+    if (glState || !fbCtx) return;
+    const targetH = Math.max(120, Math.min(200, Math.round(h * 0.65)));
+    const targetW = Math.max(160, Math.round((w / Math.max(1, h)) * targetH));
+    if (targetW === fbWidth && targetH === fbHeight && fbImageData) return;
+
+    fbWidth = targetW;
+    fbHeight = targetH;
+    fbCanvas.width = fbWidth;
+    fbCanvas.height = fbHeight;
+    fbImageData = fbCtx.createImageData(fbWidth, fbHeight);
+    lastFallbackDraw = -Infinity;
+
+    const count = fbWidth * fbHeight;
+    fbR = new Float32Array(count);
+    fbAngleIdx = new Uint16Array(count);
+    fbAngleFrac = new Float32Array(count);
+
+    const aspect = fbWidth / fbHeight;
+    let idx = 0;
+    for (let y = 0; y < fbHeight; y++) {
+      // Match WebGL coordinates: vUv.y = 1 - (y + 0.5) / fbHeight -> py = vUv.y - 0.510
+      const py = 0.49 - (y + 0.5) / fbHeight;
+      for (let x = 0; x < fbWidth; x++, idx++) {
+        const px = ((x + 0.5) / fbWidth - 0.5) * aspect;
+        const r = Math.hypot(px, py);
+        fbR[idx] = r;
+
+        let a = Math.atan2(py, px);
+        if (a < 0) a += TAU;
+        const pos = (a / TAU) * ANGLE_STEPS;
+        const i0 = Math.floor(pos) % ANGLE_STEPS;
+        fbAngleIdx[idx] = i0;
+        fbAngleFrac[idx] = pos - Math.floor(pos);
+      }
+    }
+  }
+
   function resizeCanvas() {
     // AI-GENERATED WITH Google Gemini (July 2026)
     // Prompt: Add fallbacks to canvas sizing to prevent collapse on mobile devices.
@@ -347,12 +414,14 @@ document.addEventListener("DOMContentLoaded", function () {
     canvas.height = Math.round(cssHeight * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Render shader at crisp 1x CSS pixels (plasma glow upscales silkily while staying fast on every GPU)
+    // Render shader at crisp 1.25x CSS pixels (silk glow upscales cleanly while staying fast)
     const glScale = Math.min(dpr, 1.25);
     glCanvas.width = Math.max(1, Math.round(cssWidth * glScale));
     glCanvas.height = Math.max(1, Math.round(cssHeight * glScale));
     if (glState) {
       glState.gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    } else {
+      resizeFallbackBuffer(cssWidth, cssHeight);
     }
   }
 
@@ -360,8 +429,14 @@ document.addEventListener("DOMContentLoaded", function () {
     if (animationId) resizeCanvas();
   });
 
-  function updateAudioState() {
+  function updateAudioState(dt) {
     const N = AUDIO_BINS;
+    const clampedDt = Math.max(0.001, Math.min(0.1, dt || 1 / 60));
+    const ringAlpha = 1 - Math.exp(-clampedDt / 0.061);
+    const bandAlpha = 1 - Math.exp(-clampedDt / 0.075);
+    const highAlpha = 1 - Math.exp(-clampedDt / 0.067);
+    const loudAlpha = 1 - Math.exp(-clampedDt / 0.095);
+    const decayFactor = Math.exp(-clampedDt / 0.2);
 
     if (analyser && timeData && freqData) {
       analyser.getByteTimeDomainData(timeData);
@@ -381,38 +456,40 @@ document.addEventListener("DOMContentLoaded", function () {
         peak = Math.max(peak, Math.abs(targetRing[i]));
       }
 
-      // Automatic gain control so speech and music drive the ribbons consistently
-      peakLevel = peak > peakLevel ? peak : peakLevel * 0.985 + peak * 0.015;
+      // Automatic gain control so speech and music drive the aurora consistently
+      const peakDecay = Math.exp(-clampedDt / 1.1);
+      peakLevel = peak > peakLevel ? peak : peakLevel * peakDecay + peak * (1 - peakDecay);
       const gain = 1 / Math.max(peakLevel, 0.075);
       for (let i = 0; i < N; i++) {
         targetRing[i] = Math.max(-1, Math.min(1, targetRing[i] * gain));
       }
-      loudness += (Math.min(1, peak * gain) - loudness) * 0.16;
+      loudness += (Math.min(1, peak * gain) - loudness) * loudAlpha;
 
-      // Frequency bands: bass (breathing/halo), mids (voice/body), highs (outer crest shimmer)
+      // Frequency bands: bass (breathing/halo), mids (fold amplitude), highs (outer crest shimmer)
       let bassSum = 0;
       for (let i = 1; i <= 8; i++) bassSum += freqData[i];
-      bassLevel += (bassSum / (8 * 255) - bassLevel) * 0.2;
+      bassLevel += (bassSum / (8 * 255) - bassLevel) * bandAlpha;
 
       let midSum = 0;
       for (let i = 9; i <= 75; i++) midSum += freqData[i];
-      midLevel += (midSum / (67 * 255) - midLevel) * 0.2;
+      midLevel += (midSum / (67 * 255) - midLevel) * bandAlpha;
 
       let highSum = 0;
       for (let i = 76; i <= 200; i++) highSum += freqData[i];
-      highLevel += (highSum / (125 * 255) - highLevel) * 0.22;
+      highLevel += (highSum / (125 * 255) - highLevel) * highAlpha;
     } else {
       targetRing.fill(0);
-      bassLevel *= 0.92;
-      midLevel *= 0.92;
-      highLevel *= 0.92;
-      loudness *= 0.94;
+      bassLevel *= decayFactor;
+      midLevel *= decayFactor;
+      highLevel *= decayFactor;
+      loudness *= decayFactor;
     }
 
-    // Temporal smoothing
+    // Separate frame-rate-independent temporal smoothing from spatial smoothing
     for (let i = 0; i < N; i++) {
-      smoothRing[i] += (targetRing[i] - smoothRing[i]) * 0.24;
+      temporalRing[i] += (targetRing[i] - temporalRing[i]) * ringAlpha;
     }
+    smoothRing.set(temporalRing);
 
     // Spatial circular smoothing (3 passes) so audio undulations stay silky and never jagged
     for (let pass = 0; pass < 3; pass++) {
@@ -428,66 +505,224 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  // Fallback 2D renderer used only if WebGL is unavailable on the device
-  function drawFallback2D(w, h, t) {
-    const cx = w * 0.5;
-    const cy = h * 0.448;
-    const breath = 1 + Math.sin(t * 1.05) * 0.01 + bassLevel * 0.036;
+  function sampleAudio2D(angle, shift = 0) {
+    let u = (angle + shift) / TAU;
+    u -= Math.floor(u);
+    const pos = u * AUDIO_BINS - 0.5;
+    const base = Math.floor(pos);
+    const f = pos - base;
+    const i0 = ((base % AUDIO_BINS) + AUDIO_BINS) % AUDIO_BINS;
+    const i1 = (i0 + 1) % AUDIO_BINS;
+    return smoothRing[i0] * (1 - f) + smoothRing[i1] * f;
+  }
 
-    ctx.globalCompositeOperation = "source-over";
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, w, h);
+  function gaussian(d, wi, wo) {
+    const q = d / (d < 0 ? wi : wo);
+    return Math.exp(-q * q);
+  }
 
-    // Outer emerald-teal ambient halo
-    const outerHalo = ctx.createRadialGradient(cx, cy, h * 0.22, cx, cy, h * 0.58);
-    outerHalo.addColorStop(0, "rgba(0, 0, 0, 0)");
-    outerHalo.addColorStop(0.55, `rgba(12, 170, 145, ${0.22 + bassLevel * 0.12})`);
-    outerHalo.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = outerHalo;
-    ctx.fillRect(0, 0, w, h);
+  function smoothstep(edge0, edge1, value) {
+    const x = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
+    return x * x * (3 - 2 * x);
+  }
 
-    // Inner indigo glow
-    const innerGlow = ctx.createRadialGradient(cx, cy, h * 0.08, cx, cy, h * 0.30);
-    innerGlow.addColorStop(0, "rgba(0, 0, 0, 0)");
-    innerGlow.addColorStop(0.75, `rgba(40, 52, 190, ${0.32 + bassLevel * 0.15})`);
-    innerGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = innerGlow;
-    ctx.fillRect(0, 0, w, h);
-
-    const bands = [
-      { r: 0.27, phase: 0.3, speed: 0.85, color: "rgba(95, 105, 255, 0.55)", glow: "rgba(55, 68, 240, 0.35)", lw: 5 },
-      { r: 0.31, phase: 1.5, speed: -0.95, color: "rgba(45, 135, 255, 0.60)", glow: "rgba(25, 115, 240, 0.35)", lw: 6 },
-      { r: 0.34, phase: 2.7, speed: 1.05, color: "rgba(20, 225, 255, 0.72)", glow: "rgba(10, 185, 235, 0.40)", lw: 6 },
-      { r: 0.37, phase: 4.1, speed: -1.1, color: "rgba(50, 255, 235, 0.80)", glow: "rgba(15, 220, 200, 0.42)", lw: 5 },
-      { r: 0.41, phase: 5.2, speed: 0.9, color: "rgba(190, 255, 165, 0.95)", glow: "rgba(85, 255, 130, 0.55)", lw: 4 },
-    ];
-
-    ctx.globalCompositeOperation = "lighter";
-    const pts = 96;
-    for (const band of bands) {
-      ctx.beginPath();
-      for (let i = 0; i <= pts; i++) {
-        const a = (i / pts) * Math.PI * 2;
-        const wv =
-          0.48 * Math.sin(6 * a + t * 0.36 * band.speed + band.phase) +
-          0.34 * Math.sin(5 * a - t * 0.27 * band.speed + band.phase * 1.7 + 1.1) +
-          0.24 * Math.sin(3 * a + t * 0.19 * band.speed - band.phase * 0.9 + 2.4);
-        const audio = smoothRing[Math.floor(((i % pts) / pts) * AUDIO_BINS)];
-        const rad = h * (band.r + wv * 0.017 * (0.72 + 0.42 * loudness) + audio * 0.025) * breath;
-        const x = cx + Math.cos(a) * rad;
-        const y = cy + Math.sin(a) * rad;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.closePath();
-      ctx.lineWidth = band.lw * 3.2;
-      ctx.strokeStyle = band.glow;
-      ctx.stroke();
-      ctx.lineWidth = band.lw;
-      ctx.strokeStyle = band.color;
-      ctx.stroke();
+  // Fallback CPU distance-field 2D renderer mirroring the WebGL aurora shader
+  function drawFallback2D(w, h, t, now) {
+    if (!fbCtx || !fbImageData || !fbR) {
+      resizeFallbackBuffer(w, h);
     }
+    if (!fbCtx || !fbImageData || !fbR) return;
+
+    // Throttle CPU distance-field updates to ~30 FPS while still presenting every frame
+    if (now - lastFallbackDraw >= 32) {
+      lastFallbackDraw = now;
+
+      const D = 1 + 0.14 * midLevel + 0.08 * loudness;
+      const s = 0.3 * t;
+      const breathBase = 0.002 * Math.sin(1.05 * t) + 0.01 * bassLevel;
+
+      for (let i = 0; i < ANGLE_STEPS; i++) {
+        const a = (i / ANGLE_STEPS) * TAU;
+        const z = a + 0.045 * t;
+        const b = breathBase + 0.012 * sampleAudio2D(a, 0);
+
+        let R =
+          0.421 + b +
+          0.011 * Math.cos(2 * a) -
+          0.006 * Math.sin(4 * z + 1.1) +
+          0.01 * Math.sin(6 * z + 1.93) +
+          0.009 * Math.sin(7 * a - 0.19 * t - 2.67);
+        const e = Math.max(0, -Math.sin(a) * R - 0.394);
+        R -= (e * e) / (e + 0.01);
+
+        const I =
+          0.27 + b +
+          D *
+            (0.01 * Math.sin(2 * z + 0.65) +
+              0.016 * Math.sin(3 * z + 0.59) +
+              0.015 * Math.sin(4 * a - 0.14 * t + 3.13) +
+              0.006 * Math.sin(5 * z + 1.07));
+
+        let C =
+          0.355 + b +
+          D *
+            (0.009 * Math.cos(2 * a) +
+              0.015 * Math.sin(3 * z + 1.27) +
+              0.015 * Math.sin(5 * a - 0.16 * t + 2.11) +
+              0.015 * Math.sin(7 * z) +
+              0.009 * Math.sin(8 * a - 0.17 * t - 1.46));
+        C = Math.max(I + 0.024, Math.min(R - 0.012, C));
+
+        const B = I + (C - I) * (0.43 + 0.17 * Math.sin(5 * z + 0.6));
+        const T = Math.max(
+          I + 0.01,
+          Math.min(
+            R - 0.016,
+            C - 0.022 + 0.028 * Math.sin(4 * z - 1.1) + 0.008 * Math.sin(6 * a - 0.24 * t)
+          )
+        );
+
+        fbRadii.I[i] = I;
+        fbRadii.B[i] = B;
+        fbRadii.T[i] = T;
+        fbRadii.C[i] = C;
+        fbRadii.R[i] = R;
+        fbRadii.vB[i] = 0.68 + 0.32 * Math.sin(5 * a + 2.1 + s);
+        fbRadii.vT[i] = 0.68 + 0.32 * Math.sin(4 * a + 1.3 + s);
+        fbRadii.vI[i] = 0.68 + 0.32 * Math.sin(3 * a + 1.1 + s);
+        fbRadii.vC[i] = 0.82 + 0.18 * Math.sin(3 * a - 0.4 + s);
+        fbRadii.k[i] = 0.5 + 0.5 * Math.sin(5 * a - 0.18 * t + 0.7);
+      }
+
+      const pixels = fbImageData.data;
+      const count = fbWidth * fbHeight;
+      const haloBass = 1 + 0.14 * bassLevel;
+      const highBoost = 0.1 * highLevel;
+      const { I: arrI, B: arrB, T: arrT, C: arrC, R: arrR, vB: arrVB, vT: arrVT, vI: arrVI, vC: arrVC, k: arrK } = fbRadii;
+
+      for (let idx = 0; idx < count; idx++) {
+        const off = idx * 4;
+        const r = fbR[idx];
+        if (r <= 0.018 || r > 0.68) {
+          pixels[off] = 0;
+          pixels[off + 1] = 0;
+          pixels[off + 2] = 0;
+          pixels[off + 3] = 255;
+          continue;
+        }
+
+        const i0 = fbAngleIdx[idx];
+        const i1 = (i0 + 1) % ANGLE_STEPS;
+        const f = fbAngleFrac[idx];
+        const f1 = 1 - f;
+
+        const I = arrI[i0] * f1 + arrI[i1] * f;
+        const B = arrB[i0] * f1 + arrB[i1] * f;
+        const T = arrT[i0] * f1 + arrT[i1] * f;
+        const C = arrC[i0] * f1 + arrC[i1] * f;
+        const R = arrR[i0] * f1 + arrR[i1] * f;
+        const vB = arrVB[i0] * f1 + arrVB[i1] * f;
+        const vT = arrVT[i0] * f1 + arrVT[i1] * f;
+        const vI = arrVI[i0] * f1 + arrVI[i1] * f;
+        const vC = arrVC[i0] * f1 + arrVC[i1] * f;
+        const k = arrK[i0] * f1 + arrK[i1] * f;
+
+        const x = Math.min(r / 0.27, 1);
+        const xx = x * x;
+        let cr = 16 * xx;
+        let cg = 35 * xx;
+        let cb = 78 * x * Math.sqrt(x);
+
+        let m = smoothstep(-0.005, 0.036, r - I);
+        cr += (11 - cr) * m;
+        cg += (38 - cg) * m;
+        cb += (78 - cb) * m;
+
+        m = smoothstep(I + 0.01, Math.max(I + 0.045, C), r);
+        cr += (0 - cr) * m;
+        cg += (103 - cg) * m;
+        cb += (116 - cb) * m;
+
+        // Smoky cobalt fold
+        let q = (r - B) / (0.72 + 0.5 * vB);
+        let body = vB * gaussian(q, 0.038, 0.019);
+        let crest = 0.72 * vB * gaussian(q, 0.008, 0.008);
+        cr = cr + (12 - cr) * body + 8 * crest;
+        cg = cg + (48 - cg) * body + 43 * crest;
+        cb = cb + (97 - cb) * body + 59 * crest;
+
+        // Deep cyan-petrol fold
+        q = (r - T) / (0.72 + 0.5 * vT);
+        body = vT * gaussian(q, 0.033, 0.023);
+        crest = 0.86 * vT * gaussian(q, 0.006, 0.006);
+        cr = cr + (0 - cr) * body;
+        cg = cg + (122 - cg) * body + 86 * crest;
+        cb = cb + (147 - cb) * body + 79 * crest;
+
+        // Inner cobalt-blue reflection
+        q = (r - I) / (0.72 + 0.5 * vI);
+        body = vI * gaussian(q, 0.023, 0.014);
+        crest = vI * gaussian(q, 0.006, 0.006);
+        cr = cr + (26 - cr) * body + 42 * crest;
+        cg = cg + (39 - cg) * body + 57 * crest;
+        cb = cb + (100 - cb) * body + 84 * crest;
+
+        // Main turquoise-aqua fold
+        q = (r - C) / (0.72 + 0.5 * vC);
+        body = vC * gaussian(q, 0.035, 0.023);
+        crest = vC * gaussian(q, 0.006, 0.006);
+        cr = cr + (0 - cr) * body;
+        cg = cg + (153 - cg) * body + 106 * crest;
+        cb = cb + (151 - cb) * body + 96 * crest;
+
+        // Outer emerald atmosphere & rim
+        const d = r - R;
+        const gWide = gaussian(d, 0.093, 0.093);
+        const gNear = gaussian(d, 0.026, 0.026);
+        const haloFade = haloBass * (1 - smoothstep(0.125, 0.194, d));
+        const hr = 55 * gNear * haloFade;
+        const hg = (80 * gWide + 102 * gNear) * haloFade;
+        const hb = (80 * gWide + 22 * gNear) * haloFade;
+
+        const veil = gaussian(d, 0.044, 0.02) * (0.45 + 0.34 * k);
+        cr += (0 - cr) * veil;
+        cg += (182 - cg) * veil;
+        cb += (135 - cb) * veil;
+
+        const ext = smoothstep(-0.033, 0, d);
+        cr += (hr - cr) * ext;
+        cg += (hg - cg) * ext;
+        cb += (hb - cb) * ext;
+
+        const rimWide = gaussian(d, 0.024 + 0.009 * k, 0.01);
+        const rimHot = gaussian(d, 0.009 + 0.003 * k, 0.006) * (1 + highBoost + 0.18 * (k - 0.5));
+        cr += 66 * rimWide + 78 * rimHot;
+        cg += 63 * rimWide + 35 * rimHot;
+        cb += 45 * rimWide + 57 * rimHot;
+
+        const voidMask = smoothstep(0.018, 0.075, r);
+        cr *= voidMask;
+        cg *= voidMask;
+        cb *= voidMask;
+
+        const maxCh = Math.max(cr, cg, cb) / 255;
+        let scale = 1;
+        if (maxCh > 0.9) {
+          scale = (1 - 0.1 * Math.exp(-(maxCh - 0.9) / 0.1)) / maxCh;
+        }
+
+        pixels[off] = Math.min(255, Math.max(0, cr * scale));
+        pixels[off + 1] = Math.min(255, Math.max(0, cg * scale));
+        pixels[off + 2] = Math.min(255, Math.max(0, cb * scale));
+        pixels[off + 3] = 255;
+      }
+
+      fbCtx.putImageData(fbImageData, 0, 0);
+    }
+
     ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.drawImage(fbCanvas, 0, 0, w, h);
   }
 
   function drawTrackedText(text, cx, y, tracking) {
@@ -505,38 +740,57 @@ document.addEventListener("DOMContentLoaded", function () {
 
   function drawLabel(w, h) {
     ctx.save();
+    const font = "system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    const labelSize = Math.max(8, h * 0.033);
+    const titleSize = Math.max(11, h * 0.048);
+
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
-    ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
-    ctx.shadowBlur = 7;
+    ctx.shadowColor = "rgba(0, 0, 0, 0.65)";
+    ctx.shadowBlur = h * 0.013;
 
-    ctx.font = "600 10.5px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
-    ctx.fillStyle = "rgba(170, 212, 206, 0.82)";
-    drawTrackedText("AD BREAK", w / 2, h - 26, 2.0);
+    ctx.font = `500 ${labelSize}px ${font}`;
+    ctx.fillStyle = "rgba(143, 196, 187, 0.78)";
+    drawTrackedText("AD BREAK", w * 0.5, h * 0.936, h * 0.0048);
 
     if (adTitle) {
-      ctx.font = "500 15px system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.fillStyle = "rgba(218, 228, 228, 0.90)";
+      ctx.font = `400 ${titleSize}px ${font}`;
+      ctx.fillStyle = "rgba(193, 214, 211, 0.84)";
       let title = adTitle;
       const maxWidth = w * 0.8;
-      while (title.length > 1 && ctx.measureText(title + "…").width > maxWidth) {
-        title = title.slice(0, -1);
+      if (ctx.measureText(title).width > maxWidth) {
+        while (title.length > 1 && ctx.measureText(title + "…").width > maxWidth) {
+          title = title.slice(0, -1);
+        }
+        title += "…";
       }
-      ctx.fillText(title === adTitle ? title : title + "…", w / 2, h - 9);
+      const descent = ctx.measureText(title).actualBoundingBoxDescent || titleSize * 0.22;
+      const titleY = Math.min(h * 0.988, h - descent - 1);
+      ctx.fillText(title, w * 0.5, titleY);
     }
     ctx.restore();
   }
 
   function drawWaveform() {
     if (animationId) cancelAnimationFrame(animationId);
+    startTime = null;
+    lastFrameTime = null;
+    lastFallbackDraw = -Infinity;
     resizeCanvas();
 
     function draw(now) {
-      const t = (now || 0) * 0.001;
+      const ts = now || 0;
+      if (startTime === null) {
+        startTime = ts;
+        lastFrameTime = ts;
+      }
+      const dt = (ts - lastFrameTime) * 0.001;
+      lastFrameTime = ts;
+      const t = (ts - startTime) * 0.001;
       const w = cssWidth;
       const h = cssHeight;
 
-      updateAudioState();
+      updateAudioState(dt);
 
       if (glState) {
         const { gl, tex, uRes, uTime, uBass, uMid, uHigh, uLoudness } = glState;
@@ -563,7 +817,7 @@ document.addEventListener("DOMContentLoaded", function () {
         ctx.globalAlpha = 1;
         ctx.drawImage(glCanvas, 0, 0, w, h);
       } else {
-        drawFallback2D(w, h, t);
+        drawFallback2D(w, h, t, ts);
       }
 
       drawLabel(w, h);
@@ -656,6 +910,7 @@ document.addEventListener("DOMContentLoaded", function () {
       analyser.disconnect();
       analyser = null;
     }
+    temporalRing.fill(0);
     smoothRing.fill(0);
     targetRing.fill(0);
     bassLevel = 0;
@@ -664,6 +919,9 @@ document.addEventListener("DOMContentLoaded", function () {
     peakLevel = 0.1;
     loudness = 0;
     adTitle = "";
+    startTime = null;
+    lastFrameTime = null;
+    lastFallbackDraw = -Infinity;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     // AI-GENERATED END
