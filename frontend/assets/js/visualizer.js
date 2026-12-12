@@ -41,23 +41,61 @@ document.addEventListener("DOMContentLoaded", function () {
   // AI-GENERATED END
 
   // AI-GENERATED WITH Claude (December 2026)
-  // Prompt: Replace the linear waveform with a glowing circular audio visualizer for ad breaks.
+  // Prompt: Replace the linear waveform with a large, glowing circular visualizer for ad breaks,
+  // made of many soft, woven strands (lime outside, cyan/blue inside) with 6-7 rounded corners.
 
   // Number of points around the circle (more = smoother but more expensive)
-  const RING_POINTS = 160;
+  const RING_POINTS = 180;
 
   // Number of raw audio samples that are mapped onto the circle.
   // ~1024 samples (≈23 ms) gives a few big "lobes" instead of a noisy spiky ring.
   const SAMPLE_WINDOW = 1024;
 
-  // Three intertwined rings: each reads the same audio but shifted around the circle,
-  // scaled differently and rotating in its own direction -> organic, layered look
-  // (scale = ring radius relative to the base radius, outer lime -> inner blue)
-  const RINGS = [
-    { color: "rgba(170, 255, 90, 0.9)",  glow: "#6dff2e", width: 3.0, scale: 1.0,  gain: 1.0,  shift: 0,    spin:  0.00012 },
-    { color: "rgba(60, 245, 210, 0.85)", glow: "#12d9b4", width: 2.6, scale: 0.94, gain: 0.85, shift: 0.33, spin: -0.00018 },
-    { color: "rgba(60, 170, 255, 0.8)",  glow: "#1a7dff", width: 2.2, scale: 0.88, gain: 0.7,  shift: 0.66, spin:  0.00024 },
+  // Many thin, semi-transparent strands together form one thick, soft band
+  const STRAND_COUNT = 22;
+
+  // Colors of the band from the inside to the outside: blue -> cyan -> lime
+  const COLOR_STOPS = [
+    [40, 110, 255],
+    [25, 225, 230],
+    [140, 255, 70],
   ];
+
+  // Slowly moving base shape: overlapping waves around the circle.
+  // k = how many bumps a wave has, so k = 6 and 7 give the soft 6-7 corners.
+  const HARMONICS = [
+    { k: 6, amp: 0.55, speed: 0.00035 },
+    { k: 7, amp: 0.35, speed: -0.00025 },
+    { k: 3, amp: 0.25, speed: 0.00015 },
+  ];
+
+  // Mixes the color for a strand: t = 0 innermost (blue), t = 1 outermost (lime)
+  function strandColor(t, alpha) {
+    const pos = t * (COLOR_STOPS.length - 1);
+    const i = Math.min(Math.floor(pos), COLOR_STOPS.length - 2);
+    const f = pos - i;
+    const a = COLOR_STOPS[i];
+    const b = COLOR_STOPS[i + 1];
+    const rgb = a.map((v, c) => Math.round(v + (b[c] - v) * f));
+    return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha.toFixed(2)})`;
+  }
+
+  // Every strand gets its own fixed random properties, so the strands
+  // cross each other and look woven instead of like parallel lines
+  const strands = [];
+  for (let i = 0; i < STRAND_COUNT; i++) {
+    const t = i / (STRAND_COUNT - 1);
+    strands.push({
+      t,
+      scale: 0.78 + 0.26 * t + (Math.random() - 0.5) * 0.06, // radius relative to the base radius
+      phase: (Math.random() - 0.5) * 1.6,                   // shift of the base shape -> crossings
+      wobble: 0.6 + Math.random() * 0.8,                    // how strongly it follows the base shape
+      shift: Math.floor(Math.random() * RING_POINTS),       // which part of the audio it uses
+      spin: (Math.random() - 0.5) * 0.0004,                 // own slow rotation
+      width: 0.8 + Math.random() * 1.8,
+      color: strandColor(t, 0.22 + Math.random() * 0.33),
+    });
+  }
 
   let timeData = null; // reused buffers (no allocation per frame)
   let freqData = null;
@@ -65,11 +103,25 @@ document.addEventListener("DOMContentLoaded", function () {
   const target = new Float32Array(RING_POINTS);
   const smoothed = new Float32Array(RING_POINTS); // values from the previous frame
   const tmp = new Float32Array(RING_POINTS);
+  const xs = new Float32Array(RING_POINTS);
+  const ys = new Float32Array(RING_POINTS);
   let bassLevel = 0;
   let peakLevel = 0.1; // recent loudness, used for automatic gain
+  let loudness = 0;    // 0 = silence, 1 = loud (after automatic gain)
   let adTitle = "";
   let cssWidth = 0;
   let cssHeight = 0;
+  let dpr = 1;
+
+  // Offscreen canvases: the strands are drawn on "layer", then shrunk step by step
+  // into the "bloom" canvases. Scaling them back up blurs them -> soft glow.
+  // (works in every browser, unlike ctx.filter = "blur()", which older Safari lacks)
+  const layer = document.createElement("canvas");
+  const layerCtx = layer.getContext("2d");
+  const blooms = [4, 8, 16].map((factor) => {
+    const c = document.createElement("canvas");
+    return { canvas: c, ctx: c.getContext("2d"), factor };
+  });
 
   function resizeCanvas() {
     // AI-GENERATED WITH Google Gemini (July 2026)
@@ -78,18 +130,23 @@ document.addEventListener("DOMContentLoaded", function () {
     cssHeight = canvas.clientHeight || canvas.parentElement.clientHeight || 315;
     // AI-GENERATED END
 
-    // Render at the real pixel density so the glow stays sharp on retina displays
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(cssWidth * dpr);
-    canvas.height = Math.round(cssHeight * dpr);
+    // Render at the real pixel density so everything stays sharp on retina displays
+    dpr = window.devicePixelRatio || 1;
+    canvas.width = layer.width = Math.round(cssWidth * dpr);
+    canvas.height = layer.height = Math.round(cssHeight * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // draw in CSS pixels from here on
+
+    for (const b of blooms) {
+      b.canvas.width = Math.max(1, Math.ceil(cssWidth / b.factor));
+      b.canvas.height = Math.max(1, Math.ceil(cssHeight / b.factor));
+    }
   }
 
   window.addEventListener("resize", () => {
     if (animationId) resizeCanvas();
   });
 
-  // Reads the audio and turns it into one offset value (-1..1) per point on the circle
+  // Reads the audio and turns it into one offset value (about -1..1) per point on the circle
   function updateRingData() {
     const N = RING_POINTS;
 
@@ -114,11 +171,12 @@ document.addEventListener("DOMContentLoaded", function () {
         peak = Math.max(peak, Math.abs(target[i]));
       }
 
-      // Automatic gain: quiet speech and loud music should both deform the ring nicely.
+      // Automatic gain: quiet speech and loud music should both move the ring nicely.
       // The peak rises fast and falls slowly; the lower limit stops pure noise from being blown up.
       peakLevel = peak > peakLevel ? peak : peakLevel * 0.985 + peak * 0.015;
       const gain = 1 / Math.max(peakLevel, 0.08);
       for (let i = 0; i < N; i++) target[i] *= gain;
+      loudness += (Math.min(1, peak * gain) - loudness) * 0.15;
 
       // bass energy (lowest frequency bins) makes the whole ring "breathe"
       let bass = 0;
@@ -126,8 +184,9 @@ document.addEventListener("DOMContentLoaded", function () {
       for (let i = 1; i <= bassBins; i++) bass += freqData[i];
       bassLevel += (bass / (bassBins * 255) - bassLevel) * 0.2;
     } else {
-      target.fill(0); // no audio (yet): calm, perfect circle
+      target.fill(0); // no audio (yet): only the slowly moving base shape
       bassLevel *= 0.9;
+      loudness *= 0.95;
     }
 
     // smooth over time: ease the previous frame towards the new values (fluid motion)
@@ -149,57 +208,57 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  // Draws one closed, smooth ring through all points (quadratic curves through midpoints)
-  function drawRing(cx, cy, baseRadius, amplitude, ring, time) {
+  // Draws one closed, smooth strand through all points (quadratic curves through midpoints)
+  function drawStrand(c, cx, cy, baseRadius, strand, time) {
     const N = RING_POINTS;
-    const shift = Math.floor(ring.shift * N);
-    const rotation = time * ring.spin;
-    const maxOffset = baseRadius * 0.45; // keep the ring inside the screen
+    const rotation = time * strand.spin;
+    // the base shape is always a bit visible and gets stronger when the audio is loud
+    const shapeStrength = baseRadius * 0.1 * strand.wobble * (0.45 + 0.55 * loudness);
+    const audioStrength = baseRadius * 0.14 * (0.5 + 0.5 * strand.t);
+    const maxOffset = baseRadius * 0.3; // keep the ring inside the screen
+    const radius = baseRadius * strand.scale * (1 + bassLevel * 0.08);
 
-    const xs = new Array(N);
-    const ys = new Array(N);
     for (let i = 0; i < N; i++) {
       const angle = (i / N) * Math.PI * 2 + rotation;
-      let offset = smoothed[(i + shift) % N] * amplitude * ring.gain;
+
+      let shape = 0;
+      for (const h of HARMONICS) {
+        shape += h.amp * Math.sin(h.k * angle + time * h.speed + strand.phase);
+      }
+
+      let offset = shape * shapeStrength + smoothed[(i + strand.shift) % N] * audioStrength;
       offset = Math.max(-maxOffset, Math.min(maxOffset, offset));
-      const r = baseRadius * ring.scale + offset;
+
+      const r = radius + offset;
       xs[i] = cx + Math.cos(angle) * r; // polar -> cartesian
       ys[i] = cy + Math.sin(angle) * r;
     }
 
-    ctx.beginPath();
-    ctx.moveTo((xs[N - 1] + xs[0]) / 2, (ys[N - 1] + ys[0]) / 2);
+    c.beginPath();
+    c.moveTo((xs[N - 1] + xs[0]) / 2, (ys[N - 1] + ys[0]) / 2);
     for (let i = 0; i < N; i++) {
       const next = (i + 1) % N;
-      ctx.quadraticCurveTo(xs[i], ys[i], (xs[i] + xs[next]) / 2, (ys[i] + ys[next]) / 2);
+      c.quadraticCurveTo(xs[i], ys[i], (xs[i] + xs[next]) / 2, (ys[i] + ys[next]) / 2);
     }
-    ctx.closePath();
-
-    // outer glow
-    ctx.shadowBlur = 16;
-    ctx.shadowColor = ring.glow;
-    ctx.strokeStyle = ring.color;
-    ctx.lineWidth = ring.width;
-    ctx.stroke();
-
-    // bright thin core on top -> "neon tube" look
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
-    ctx.lineWidth = ring.width * 0.3;
-    ctx.stroke();
+    c.closePath();
+    c.strokeStyle = strand.color;
+    c.lineWidth = strand.width;
+    c.stroke();
   }
 
   function drawLabel(w, h) {
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.9)"; // keeps the text readable on top of the glow
+    ctx.shadowBlur = 8;
 
     ctx.font = "600 11px system-ui, sans-serif";
-    ctx.fillStyle = "rgba(160, 255, 225, 0.75)";
+    ctx.fillStyle = "rgba(170, 240, 225, 0.85)";
     ctx.fillText("A D   B R E A K", w / 2, h - 32);
 
     if (adTitle) {
       ctx.font = "600 16px system-ui, sans-serif";
-      ctx.fillStyle = "rgba(235, 255, 250, 0.9)";
+      ctx.fillStyle = "rgba(225, 240, 240, 0.95)";
       let title = adTitle;
       const maxWidth = w * 0.8;
       // shorten long titles with "…" so they never leave the screen
@@ -208,54 +267,70 @@ document.addEventListener("DOMContentLoaded", function () {
       }
       ctx.fillText(title === adTitle ? title : title + "…", w / 2, h - 12);
     }
+    ctx.shadowBlur = 0;
   }
 
   function drawWaveform() {
     if (animationId) cancelAnimationFrame(animationId); // never run two loops at once
     resizeCanvas();
 
-    // start from a fully black screen
-    ctx.globalCompositeOperation = "source-over";
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, cssWidth, cssHeight);
-
     function draw(time) {
       time = time || 0;
       const w = cssWidth;
       const h = cssHeight;
       const cx = w / 2;
-      const cy = h * 0.44; // a bit above center, leaves room for the label
+      const cy = h * 0.46;
       const minDim = Math.min(w, h);
+      // without audio the ring breathes slowly
+      const idle = analyser ? 0 : Math.sin(time / 900) * 0.02;
+      const baseRadius = minDim * 0.37 * (1 + idle);
 
       updateRingData();
 
-      // semi-transparent black instead of clearing -> previous frames fade out as glowing trails
-      ctx.globalCompositeOperation = "source-over";
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = "rgba(0, 0, 0, 0.25)";
-      ctx.fillRect(0, 0, w, h);
-
-      // radius pulses with the bass; without audio it breathes slowly
-      const idle = analyser ? 0 : Math.sin(time / 900) * 0.03;
-      const baseRadius = minDim * 0.27 * (1 + bassLevel * 0.15 + idle);
-      const amplitude = minDim * 0.09; // max deformation at full (auto-gained) level
-
-      // soft halo behind the rings
-      const halo = ctx.createRadialGradient(cx, cy, baseRadius * 0.7, cx, cy, baseRadius * 1.5);
-      halo.addColorStop(0, "rgba(0, 0, 0, 0)");
-      halo.addColorStop(0.45, `rgba(40, 255, 200, ${0.04 + bassLevel * 0.08})`);
-      halo.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = halo;
-      ctx.fillRect(0, 0, w, h);
-
-      // "lighter" adds the colors where rings overlap -> they glow brighter
-      ctx.globalCompositeOperation = "lighter";
-      for (let r = RINGS.length - 1; r >= 0; r--) {
-        drawRing(cx, cy, baseRadius, amplitude, RINGS[r], time);
+      // 1) all strands on the offscreen layer (normal blending keeps the colors, no white-out)
+      layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+      layerCtx.clearRect(0, 0, layer.width, layer.height);
+      layerCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      layerCtx.lineJoin = "round";
+      for (const strand of strands) {
+        drawStrand(layerCtx, cx, cy, baseRadius, strand, time);
       }
 
+      // 2) glow: shrink the layer step by step (1/4, 1/8, 1/16 of the size)
+      let source = layer;
+      for (const b of blooms) {
+        b.ctx.clearRect(0, 0, b.canvas.width, b.canvas.height);
+        b.ctx.drawImage(source, 0, 0, b.canvas.width, b.canvas.height);
+        source = b.canvas;
+      }
+
+      // 3) put everything together on the visible canvas
       ctx.globalCompositeOperation = "source-over";
-      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, w, h);
+
+      // dark blue shimmer on the inner edge of the ring
+      const inner = ctx.createRadialGradient(cx, cy, baseRadius * 0.35, cx, cy, baseRadius * 0.85);
+      inner.addColorStop(0, "rgba(10, 30, 120, 0)");
+      inner.addColorStop(0.8, `rgba(20, 70, 230, ${0.16 + bassLevel * 0.15})`);
+      inner.addColorStop(1, "rgba(20, 70, 230, 0)");
+      ctx.fillStyle = inner;
+      ctx.fillRect(0, 0, w, h);
+
+      // "lighter" adds light: blurred copies (enlarged again) + the sharp strands on top
+      ctx.globalCompositeOperation = "lighter";
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      const bloomAlpha = [0.5, 0.6, 0.75];
+      blooms.forEach((b, i) => {
+        ctx.globalAlpha = bloomAlpha[i] * (0.8 + 0.4 * loudness);
+        ctx.drawImage(b.canvas, 0, 0, w, h);
+      });
+      ctx.globalAlpha = 1;
+      ctx.drawImage(layer, 0, 0, w, h);
+
+      ctx.globalCompositeOperation = "source-over";
       drawLabel(w, h);
 
       animationId = requestAnimationFrame(draw); // request next frame
@@ -351,6 +426,7 @@ document.addEventListener("DOMContentLoaded", function () {
     smoothed.fill(0);
     bassLevel = 0;
     peakLevel = 0.1;
+    loudness = 0;
     adTitle = "";
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
