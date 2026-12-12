@@ -12,13 +12,43 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // AI-GENERATED WITH Google Gemini (July 2026)
   // Prompt: Implement a global unlockAudio function to unlock Web Audio API on first user interaction for iOS.
+  // AI-GENERATED WITH Claude (December 2026)
+  // Prompt: Make ad break audio reliable on iPad/iPhone (silent mode, "interrupted" state, gestures).
+  // iOS mutes the Web Audio API in silent mode unless the page says it plays media (Safari 17+)
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = "playback";
+  } catch (e) {}
+
+  let audioUnlocked = false; // the one-time unlock below already ran
+  let adActive = false;      // an ad break is currently shown
+  let needsTap = false;      // iOS blocked the sound -> ask the user to tap once
+  let adSession = 0;         // increases on every show/hide, so an old fetch cannot start audio late
+
+  function createAudioContext() {
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    // iOS can stop the context at any time (other app plays audio, phone call, screen lock)
+    audioContext.onstatechange = () => {
+      needsTap = adActive && audioContext.state !== "running";
+    };
+  }
+
+  function resumeAudio() {
+    // "suspended" (no gesture yet) and the iOS-only "interrupted" both need resume()
+    if (audioContext && audioContext.state !== "running") {
+      const p = audioContext.resume();
+      if (p && p.catch) p.catch(() => {});
+    }
+  }
+  // AI-GENERATED END
+
   const unlockAudio = () => {
-    if (!audioContext) {
-      audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    }
-    if (audioContext.state === "suspended") {
-      audioContext.resume();
-    }
+    // AI-GENERATED WITH Claude (December 2026)
+    // Prompt: Resume audio on every gesture, run the one-time unlock only once.
+    if (!audioContext) createAudioContext();
+    resumeAudio();
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    // AI-GENERATED END
 
     const buffer = audioContext.createBuffer(1, 1, 22050);
     const dummySource = audioContext.createBufferSource();
@@ -30,13 +60,29 @@ document.addEventListener("DOMContentLoaded", function () {
     if (adVideo) {
       adVideo.load();
     }
-
-    document.body.removeEventListener("touchstart", unlockAudio);
-    document.body.removeEventListener("click", unlockAudio);
   };
+  // AI-GENERATED END
 
-  document.body.addEventListener("touchstart", unlockAudio, { once: true });
-  document.body.addEventListener("click", unlockAudio, { once: true });
+  // AI-GENERATED WITH Claude (December 2026)
+  // Prompt: Listen to gestures that iOS accepts for audio. On iOS "touchstart" does NOT unlock
+  // audio, "touchend" does. The listeners stay active, so a tap can also resume audio that
+  // iOS stopped later (they only call resume() when the context is not running).
+  ["touchend", "click", "keydown"].forEach((type) => {
+    document.body.addEventListener(type, unlockAudio, { passive: true });
+  });
+
+  // returning to the tab/app: iOS often leaves the context "interrupted"
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && adActive) resumeAudio();
+  });
+
+  // Older Safari only knows the callback form of decodeAudioData, newer browsers return a promise
+  function decodeAudio(arrayBuffer) {
+    return new Promise((resolve, reject) => {
+      const p = audioContext.decodeAudioData(arrayBuffer, resolve, reject);
+      if (p && p.then) p.then(resolve, reject);
+    });
+  }
   // AI-GENERATED END
 
   // AI-GENERATED WITH Antigravity / Gemini (December 2026)
@@ -68,6 +114,10 @@ document.addEventListener("DOMContentLoaded", function () {
   let startTime = null;
   let lastFrameTime = null;
   let lastFallbackDraw = -Infinity;
+  // AI-GENERATED WITH Claude (December 2026)
+  // Prompt: Phase clock for the ring motion: runs calmly in silence and faster when the audio is loud.
+  let flow = 0;
+  // AI-GENERATED END
 
   // Offscreen WebGL canvas for smooth analytical aurora-silk rendering (composited onto 2D canvas)
   const glCanvas = document.createElement("canvas");
@@ -115,6 +165,7 @@ document.addEventListener("DOMContentLoaded", function () {
     uniform float uMid;
     uniform float uHigh;
     uniform float uLoudness;
+    uniform float uFlow; // motion clock (Claude, Dec 2026): faster while the audio is loud
     uniform sampler2D uAudioTex;
 
     const float TAU = 6.28318530718;
@@ -168,51 +219,54 @@ document.addEventListener("DOMContentLoaded", function () {
 
       float a = atan(p.y, p.x);
       float t = uTime;
-      float z = a + 0.045 * t;
+      // AI-GENERATED WITH Claude (December 2026)
+      // Prompt: Make the ring motion clearly visible and organic. Before, the audio moved the ring by
+      // only ~1% and the shapes drifted at 0.02-0.2 rad/s, which looked like a still image.
+      // f = motion clock (runs faster when the audio is loud), z = slowly turning + swaying angle,
+      // every layer reads the audio at a different spot so the layers move independently.
+      float f = uFlow;
+      float z = a + 0.08 * t + 0.18 * sin(0.23 * t);
 
-      // Shared coherent audio deformation (neutral at silence, smooth organic drive with audio)
-      float b =
-        0.002 * sin(1.05 * t) +
-        0.010 * uBass +
-        0.012 * sampleAudio(a, 0.0);
-      float D = 1.0 + 0.14 * uMid + 0.08 * uLoudness;
+      float b = 0.006 * sin(1.05 * t) + 0.028 * uBass; // breathing with the bass
+      float D = 1.0 + 0.9 * uMid + 0.6 * uLoudness;    // the louder, the stronger the folds
 
       // Outer lime-mint contour (strong 2nd/4th/6th/7th harmonics for organic fluid envelope)
       float R =
-        0.421 + b +
-        0.011 * cos(2.0 * a) -
-        0.006 * sin(4.0 * z + 1.10) +
-        0.010 * sin(6.0 * z + 1.93) +
-        0.009 * sin(7.0 * a - 0.19 * t - 2.67);
+        0.421 + b + 0.030 * sampleAudio(a, 0.0) +
+        0.011 * cos(2.0 * a + 0.4 * sin(0.31 * f)) -
+        0.006 * sin(4.0 * z + 1.10 + 0.5 * f) +
+        D * 0.010 * sin(6.0 * z + 1.93 - 0.7 * f) +
+        D * 0.009 * sin(7.0 * a - 0.9 * f - 2.67);
 
       // Gently cradle the lower contour above the AD BREAK label
-      float e = max(0.0, -sin(a) * R - 0.394);
-      R -= e * e / (e + 0.010);
+      // (Claude, Dec 2026: softer limit, so stronger motion is rounded off instead of cut flat)
+      float e = max(0.0, -sin(a) * R - 0.380);
+      R -= e * e / (e + 0.030);
 
       // Inner cobalt wall with pronounced 2nd/3rd/4th harmonics
-      float I = 0.270 + b + D * (
-        0.010 * sin(2.0 * z + 0.65) +
-        0.016 * sin(3.0 * z + 0.59) +
-        0.015 * sin(4.0 * a - 0.14 * t + 3.13) +
-        0.006 * sin(5.0 * z + 1.07)
+      float I = 0.270 + b + 0.036 * sampleAudio(a, 2.1) + D * (
+        0.010 * sin(2.0 * z + 0.65 + 0.4 * f) +
+        0.016 * sin(3.0 * z + 0.59 - 0.55 * f) +
+        0.015 * sin(4.0 * a - 0.8 * f + 3.13) +
+        0.006 * sin(5.0 * z + 1.07 + f)
       );
 
       // Dominant turquoise-cyan fold clamped cleanly between inner wall and outer rim
-      float C = 0.355 + b + D * (
-        0.009 * cos(2.0 * a) +
-        0.015 * sin(3.0 * z + 1.27) +
-        0.015 * sin(5.0 * a - 0.16 * t + 2.11) +
-        0.015 * sin(7.0 * z) +
-        0.009 * sin(8.0 * a - 0.17 * t - 1.46)
+      float C = 0.355 + b + 0.034 * sampleAudio(a, 4.2) + D * (
+        0.009 * cos(2.0 * a - 0.3 * f) +
+        0.015 * sin(3.0 * z + 1.27 + 0.6 * f) +
+        0.015 * sin(5.0 * a - 0.9 * f + 2.11) +
+        0.015 * sin(7.0 * z - 0.5 * f) +
+        0.009 * sin(8.0 * a - 1.1 * f - 1.46)
       );
       C = clamp(C, I + 0.024, R - 0.012);
 
       // Geometrically coupled intermediate folds (local braiding & controlled crossings)
-      float B = mix(I, C, 0.43 + 0.17 * sin(5.0 * z + 0.6));
+      float B = mix(I, C, 0.43 + 0.17 * sin(5.0 * z + 0.6 + 0.8 * f));
       float T = clamp(
         C - 0.022 +
-        0.028 * sin(4.0 * z - 1.1) +
-        0.008 * sin(6.0 * a - 0.24 * t),
+        0.028 * sin(4.0 * z - 1.1 - 0.7 * f) +
+        0.008 * sin(6.0 * a - 1.2 * f),
         I + 0.010,
         R - 0.016
       );
@@ -228,7 +282,8 @@ document.addEventListener("DOMContentLoaded", function () {
       c = mix(c, vec3(0.0, 103.0, 116.0), smoothstep(I + 0.010, max(I + 0.045, C), r));
 
       // Translucent silk folds with angle-modulated width & visibility
-      float s = 0.30 * t;
+      float s = 0.5 * t + 0.6 * f; // shimmer of the folds follows the motion clock
+      // AI-GENERATED END (motion changes; the material/colors below are unchanged)
 
       // Smoky cobalt fold
       c = fold(
@@ -272,7 +327,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
       // Separate outer emerald-teal atmospheric halo (does not wash out inner petrol gaps)
       float d = r - R;
-      float k = 0.5 + 0.5 * sin(5.0 * a - 0.18 * t + 0.7);
+      float k = 0.5 + 0.5 * sin(5.0 * a - 0.8 * f + 0.7); // (Claude, Dec 2026: follows the motion clock)
 
       vec3 halo =
         vec3(0.0, 80.0, 80.0) * g(d, 0.093, 0.093) +
@@ -359,10 +414,39 @@ document.addEventListener("DOMContentLoaded", function () {
       uMid: gl.getUniformLocation(prog, "uMid"),
       uHigh: gl.getUniformLocation(prog, "uHigh"),
       uLoudness: gl.getUniformLocation(prog, "uLoudness"),
+      uFlow: gl.getUniformLocation(prog, "uFlow"),
     };
   }
 
   glState = initWebGL();
+
+  // AI-GENERATED WITH Claude (December 2026)
+  // Prompt: Fix the visualizer on iPad/iPhone. Safari often draws a WebGL canvas that is copied
+  // into a 2D canvas with drawImage() as black/empty, and the copy is slow (GPU read-back every
+  // frame). So the WebGL canvas is now shown directly in the page, underneath the 2D canvas,
+  // which only draws the text on a transparent background.
+  glCanvas.id = "waveformGlCanvas";
+  canvas.parentElement.insertBefore(glCanvas, canvas);
+
+  function updateRendererVisibility() {
+    glCanvas.style.display = glState ? "block" : "none";
+  }
+  updateRendererVisibility();
+
+  // iOS throws WebGL contexts away (app switch, memory pressure). Without handling this the
+  // ring just disappears. While it is lost the 2D fallback draws, afterwards WebGL comes back.
+  glCanvas.addEventListener("webglcontextlost", (event) => {
+    event.preventDefault(); // tells the browser we want the context back
+    glState = null;
+    updateRendererVisibility();
+    if (animationId) resizeCanvas();
+  });
+  glCanvas.addEventListener("webglcontextrestored", () => {
+    glState = initWebGL();
+    updateRendererVisibility();
+    if (animationId) resizeCanvas();
+  });
+  // AI-GENERATED END
 
   function resizeFallbackBuffer(w, h) {
     if (glState || !fbCtx) return;
@@ -537,48 +621,51 @@ document.addEventListener("DOMContentLoaded", function () {
     if (now - lastFallbackDraw >= 32) {
       lastFallbackDraw = now;
 
-      const D = 1 + 0.14 * midLevel + 0.08 * loudness;
-      const s = 0.3 * t;
-      const breathBase = 0.002 * Math.sin(1.05 * t) + 0.01 * bassLevel;
+      // AI-GENERATED WITH Claude (December 2026)
+      // Prompt: Same visible, audio-driven motion as in the WebGL shader (keep both in sync).
+      const f = flow;
+      const D = 1 + 0.9 * midLevel + 0.6 * loudness;
+      const s = 0.5 * t + 0.6 * f;
+      const b = 0.006 * Math.sin(1.05 * t) + 0.028 * bassLevel;
+      const rot = 0.08 * t + 0.18 * Math.sin(0.23 * t);
 
       for (let i = 0; i < ANGLE_STEPS; i++) {
         const a = (i / ANGLE_STEPS) * TAU;
-        const z = a + 0.045 * t;
-        const b = breathBase + 0.012 * sampleAudio2D(a, 0);
+        const z = a + rot;
 
         let R =
-          0.421 + b +
-          0.011 * Math.cos(2 * a) -
-          0.006 * Math.sin(4 * z + 1.1) +
-          0.01 * Math.sin(6 * z + 1.93) +
-          0.009 * Math.sin(7 * a - 0.19 * t - 2.67);
-        const e = Math.max(0, -Math.sin(a) * R - 0.394);
-        R -= (e * e) / (e + 0.01);
+          0.421 + b + 0.03 * sampleAudio2D(a, 0) +
+          0.011 * Math.cos(2 * a + 0.4 * Math.sin(0.31 * f)) -
+          0.006 * Math.sin(4 * z + 1.1 + 0.5 * f) +
+          D * 0.01 * Math.sin(6 * z + 1.93 - 0.7 * f) +
+          D * 0.009 * Math.sin(7 * a - 0.9 * f - 2.67);
+        const e = Math.max(0, -Math.sin(a) * R - 0.38);
+        R -= (e * e) / (e + 0.03);
 
         const I =
-          0.27 + b +
+          0.27 + b + 0.036 * sampleAudio2D(a, 2.1) +
           D *
-            (0.01 * Math.sin(2 * z + 0.65) +
-              0.016 * Math.sin(3 * z + 0.59) +
-              0.015 * Math.sin(4 * a - 0.14 * t + 3.13) +
-              0.006 * Math.sin(5 * z + 1.07));
+            (0.01 * Math.sin(2 * z + 0.65 + 0.4 * f) +
+              0.016 * Math.sin(3 * z + 0.59 - 0.55 * f) +
+              0.015 * Math.sin(4 * a - 0.8 * f + 3.13) +
+              0.006 * Math.sin(5 * z + 1.07 + f));
 
         let C =
-          0.355 + b +
+          0.355 + b + 0.034 * sampleAudio2D(a, 4.2) +
           D *
-            (0.009 * Math.cos(2 * a) +
-              0.015 * Math.sin(3 * z + 1.27) +
-              0.015 * Math.sin(5 * a - 0.16 * t + 2.11) +
-              0.015 * Math.sin(7 * z) +
-              0.009 * Math.sin(8 * a - 0.17 * t - 1.46));
+            (0.009 * Math.cos(2 * a - 0.3 * f) +
+              0.015 * Math.sin(3 * z + 1.27 + 0.6 * f) +
+              0.015 * Math.sin(5 * a - 0.9 * f + 2.11) +
+              0.015 * Math.sin(7 * z - 0.5 * f) +
+              0.009 * Math.sin(8 * a - 1.1 * f - 1.46));
         C = Math.max(I + 0.024, Math.min(R - 0.012, C));
 
-        const B = I + (C - I) * (0.43 + 0.17 * Math.sin(5 * z + 0.6));
+        const B = I + (C - I) * (0.43 + 0.17 * Math.sin(5 * z + 0.6 + 0.8 * f));
         const T = Math.max(
           I + 0.01,
           Math.min(
             R - 0.016,
-            C - 0.022 + 0.028 * Math.sin(4 * z - 1.1) + 0.008 * Math.sin(6 * a - 0.24 * t)
+            C - 0.022 + 0.028 * Math.sin(4 * z - 1.1 - 0.7 * f) + 0.008 * Math.sin(6 * a - 1.2 * f)
           )
         );
 
@@ -591,8 +678,9 @@ document.addEventListener("DOMContentLoaded", function () {
         fbRadii.vT[i] = 0.68 + 0.32 * Math.sin(4 * a + 1.3 + s);
         fbRadii.vI[i] = 0.68 + 0.32 * Math.sin(3 * a + 1.1 + s);
         fbRadii.vC[i] = 0.82 + 0.18 * Math.sin(3 * a - 0.4 + s);
-        fbRadii.k[i] = 0.5 + 0.5 * Math.sin(5 * a - 0.18 * t + 0.7);
+        fbRadii.k[i] = 0.5 + 0.5 * Math.sin(5 * a - 0.8 * f + 0.7);
       }
+      // AI-GENERATED END
 
       const pixels = fbImageData.data;
       const count = fbWidth * fbHeight;
@@ -753,6 +841,15 @@ document.addEventListener("DOMContentLoaded", function () {
     ctx.fillStyle = "rgba(143, 196, 187, 0.78)";
     drawTrackedText("AD BREAK", w * 0.5, h * 0.936, h * 0.0048);
 
+    // AI-GENERATED WITH Claude (December 2026)
+    // Prompt: Tell the user to tap when iOS blocks the ad audio (pulses softly in the dark center).
+    if (needsTap) {
+      ctx.font = `600 ${labelSize * 1.15}px ${font}`;
+      ctx.fillStyle = `rgba(210, 235, 230, ${0.75 + 0.2 * Math.sin(performance.now() / 400)})`;
+      drawTrackedText("TAP TO PLAY SOUND", w * 0.5, h * 0.5, h * 0.0048);
+    }
+    // AI-GENERATED END
+
     if (adTitle) {
       ctx.font = `400 ${titleSize}px ${font}`;
       ctx.fillStyle = "rgba(193, 214, 211, 0.84)";
@@ -792,7 +889,12 @@ document.addEventListener("DOMContentLoaded", function () {
 
       updateAudioState(dt);
 
-      if (glState) {
+      // AI-GENERATED WITH Claude (December 2026)
+      // Prompt: Advance the motion clock: calm in silence, livelier while speech/music is loud.
+      flow += Math.max(0, Math.min(0.1, dt)) * (0.6 + 1.6 * loudness);
+      // AI-GENERATED END
+
+      if (glState && !glState.gl.isContextLost()) {
         const { gl, tex, uRes, uTime, uBass, uMid, uHigh, uLoudness } = glState;
         for (let i = 0; i < AUDIO_BINS; i++) {
           const v = Math.max(0, Math.min(255, Math.round((smoothRing[i] * 0.5 + 0.5) * 255)));
@@ -811,11 +913,13 @@ document.addEventListener("DOMContentLoaded", function () {
         gl.uniform1f(uMid, midLevel);
         gl.uniform1f(uHigh, highLevel);
         gl.uniform1f(uLoudness, loudness);
+        gl.uniform1f(glState.uFlow, flow);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-        ctx.globalCompositeOperation = "source-over";
-        ctx.globalAlpha = 1;
-        ctx.drawImage(glCanvas, 0, 0, w, h);
+        // AI-GENERATED WITH Claude (December 2026)
+        // Prompt: The WebGL canvas is visible itself, the 2D canvas on top only carries the text.
+        ctx.clearRect(0, 0, w, h);
+        // AI-GENERATED END
       } else {
         drawFallback2D(w, h, t, ts);
       }
@@ -843,19 +947,26 @@ document.addEventListener("DOMContentLoaded", function () {
     drawWaveform();
     // AI-GENERATED END
 
+    // AI-GENERATED WITH Claude (December 2026)
+    // Prompt: Guard against a hide() during loading and against blocked audio on iOS.
+    adActive = true;
+    const session = ++adSession;
+    // AI-GENERATED END
+
     // AI-GENERATED WITH Google Gemini (July 2026)
     // Prompt: Use fetch and AudioBufferSourceNode instead of HTML5 Audio to bypass iOS source swapping block.
     try {
-      if (!audioContext) {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
-      }
-      if (audioContext.state === "suspended") {
-        audioContext.resume();
-      }
+      // AI-GENERATED WITH Claude (December 2026)
+      // Prompt: Resume every non-running state (incl. iOS "interrupted"), decode Safari-safe,
+      // and stop if the ad break was hidden while the file was loading.
+      if (!audioContext) createAudioContext();
+      resumeAudio(); // not awaited: without a gesture iOS may never settle this promise
 
       const response = await fetch(audioUrl);
       const arrayBuffer = await response.arrayBuffer();
-      const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+      const audioBuffer = await decodeAudio(arrayBuffer);
+      if (session !== adSession) return; // ad break already over
+      // AI-GENERATED END
 
       bufferSource = audioContext.createBufferSource();
       bufferSource.buffer = audioBuffer;
@@ -879,6 +990,12 @@ document.addEventListener("DOMContentLoaded", function () {
       };
 
       bufferSource.start(0); // start playing audio (visualizer is already running and now reacts)
+
+      // AI-GENERATED WITH Claude (December 2026)
+      // Prompt: Show a tap hint when iOS keeps the audio blocked.
+      resumeAudio();
+      needsTap = audioContext.state !== "running";
+      // AI-GENERATED END
 
     } catch (error) {
       console.error("Audio-Fetch fehlgeschlagen:", error);
@@ -920,6 +1037,17 @@ document.addEventListener("DOMContentLoaded", function () {
     loudness = 0;
     adTitle = "";
     startTime = null;
+    // AI-GENERATED WITH Claude (December 2026)
+    // Prompt: Reset iOS audio flags and the motion clock; clear the visible WebGL canvas.
+    adActive = false;
+    needsTap = false;
+    adSession++;
+    flow = 0;
+    if (glState && !glState.gl.isContextLost()) {
+      glState.gl.clearColor(0, 0, 0, 1);
+      glState.gl.clear(glState.gl.COLOR_BUFFER_BIT);
+    }
+    // AI-GENERATED END
     lastFrameTime = null;
     lastFallbackDraw = -Infinity;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
